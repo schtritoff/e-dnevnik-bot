@@ -45,7 +45,7 @@ Root package `main`:
 | `msgtypes` | `Message` and `EventCode` (Grade, Exam, Reading, FinalGrade, NationalExam, ExamDigest, PortalDrift, Absence, Note) | none |
 | `fetch` | Portal HTTP client: SAML/SSO login, class list, grades, ICS, absences, notes. 120 s per request. Impersonates Chrome 158 | `enetx/surf` |
 | `scrape` | HTML to `Message`; retry; per-user budget of at least 20 min; drift checks (`drift.go`) | `goquery`, `retry-go/v5` |
-| `sqlitedb` | KV store on one `kv(key, value, expires_at)` table; 4 connections; expired-row sweep on open | `modernc.org/sqlite` |
+| `sqlitedb` | KV store on one `kv(key, value, expires_at)` table plus, with `--records`, the readable `events` table; 4 connections; expired-row sweep on open (kv only) | `modernc.org/sqlite` |
 | `codec` | CBOR encoding of queued messages | `fxamacker/cbor/v2` |
 | `queue` | Per-messenger failed-message queues and the outbox | `sqlitedb`, `codec` |
 | `messenger` | The eight backends and their shared send logic (`common.go`) | one SDK per backend, `go.uber.org/ratelimit` |
@@ -101,6 +101,7 @@ ticker fires (re-armed past quiet hours by nextPollDelay; first poll always runs
 | `portal-drift\x00<user>` | state | Drift confirmation and weekly alert limit |
 
 - Queue rows are read without being removed and deleted only after their outcome is durable, so delivery is at-least-once. Legacy aggregate rows are migrated and multi-message rows split on fetch.
+- With `--records`, the same file also holds an `events` table: one readable row per scraped event (username, subject, class, `EventCode` ordinal, average, JSON `fields`/`descriptions`, portal `event_time`, `first_seen`, `last_seen`), keyed by the same SHA-256 as the dedup flag and written in the same transaction. Forwarded, suppressed and seeded events are stored alike; a dedup-TTL re-fire upserts `last_seen` and keeps `first_seen`. Rows never expire — the table is a permanent local copy of the portal for later reads, with no scrape.
 - `.e-dnevnik.wa.sqlite` is the `whatsmeow` session. `calendar_token.json` is the OAuth2 token, with the issuing `client_id`.
 - There is no in-memory cache between cycles.
 

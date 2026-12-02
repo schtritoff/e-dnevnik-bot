@@ -614,18 +614,30 @@ func msgDedup(ctx context.Context, eDB *sqlitedb.Edb, wgFilter *sync.WaitGroup, 
 			// Identity first: the average row is display only (see withAverage).
 			key := g.Fields
 			aliases := classAliases(g)
+
+			// Records keep the pre-average cells (the events table carries
+			// Average in its own column), so the stored fields stay exactly the
+			// dedup identity. Stored for every new event — forwarded,
+			// suppressed or seeded — so with --records the database is a
+			// permanent local copy of the portal and a later read needs no
+			// scrape.
+			var recordFn sqlitedb.RecordFunc
+			if *records {
+				recordFn = sqlitedb.EventRecord(g)
+			}
+
 			g = withAverage(g)
 
 			// Seeded regardless of forward (not skipped before the flag), which
 			// prevents a flood when a suppressing flag is first enabled.
-			found, err := eDB.CheckAndFlagOutbox(ctx, g.Username, g.Subject, key, func() ([]byte, []byte, error) {
+			found, err := eDB.CheckAndFlagRecord(ctx, g.Username, g.Subject, key, func() ([]byte, []byte, error) {
 				forward = !firstRun(g.Username, g.Code) && !suppressedCode(g.Code) && !isStaleEvent(g, now)
 				if !forward {
 					return nil, nil, nil
 				}
 
 				return queue.OutboxRow(g)
-			}, aliases...)
+			}, recordFn, aliases...)
 			if err != nil {
 				// The guard above cannot cover the write itself. Judged by ctx, not
 				// the error, which is the driver's to word: unflagged events

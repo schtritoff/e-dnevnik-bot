@@ -68,7 +68,7 @@ func New(ctx context.Context, filePath string) (*Edb, error) {
 		expires_at INTEGER
 	);
 	CREATE INDEX IF NOT EXISTS idx_expires_at ON kv(expires_at);
-	`
+	` + eventsSchema
 	if _, err = db.ExecContext(ctx, query); err != nil {
 		_ = db.Close()
 
@@ -115,7 +115,7 @@ type Alias struct {
 // live legacy hit counts as seen and is re-flagged under the current key, so the
 // old row ages out and an upgrade does not re-alert every historical event.
 func (db *Edb) CheckAndFlagTTL(ctx context.Context, bucket, subBucket string, target []string) (bool, error) {
-	return db.CheckAndFlagOutbox(ctx, bucket, subBucket, target, nil)
+	return db.checkAndFlag(ctx, bucket, subBucket, target, nil, nil, nil)
 }
 
 // CheckAndFlagOutbox is CheckAndFlagTTL that also stores the row a new event's
@@ -126,95 +126,26 @@ func (db *Edb) CheckAndFlagTTL(ctx context.Context, bucket, subBucket string, ta
 // the database.
 //
 // A live alias counts as seen, like a legacy hit, and is probed only on a miss.
-func (db *Edb) CheckAndFlagOutbox(ctx context.Context, bucket, subBucket string, target []string, row func() ([]byte, []byte, error), aliases ...Alias) (bool, error) {
-	key := hashContent(bucket, subBucket, target)
+func (db *Edb) CheckAndFlagOutbox(ctx context.Context, bucket, subBucket string, target []string,
+	row func() ([]byte, []byte, error), aliases ...Alias,
+) (bool, error) {
+	return db.checkAndFlag(ctx, bucket, subBucket, target, row, nil, aliases)
+}
 
-	now := time.Now()
-
-	conn, err := db.db.Conn(ctx)
-	if err != nil {
-		return false, err
-	}
-	defer conn.Close()
-
-	if _, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
-		return false, err
-	}
-
-	committed := false
-
-	defer func() { //nolint:contextcheck // detaching is the point, see below
-		if !committed {
-			// Fresh ctx: rollback must run even once the caller's is cancelled.
-			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
-		}
-	}()
-
-	found, err := keyLive(ctx, conn, key, now)
-	if err != nil {
-		return false, err
-	}
-
-	migrated := false
-
-	if !found {
-		// Flagged by a pre-separator release.
-		migrated, err = keyLive(ctx, conn, hashContentLegacy(bucket, subBucket, target), now)
-		if err != nil {
-			return false, err
-		}
-
-		for i := 0; i < len(aliases) && !migrated; i++ {
-			migrated, err = keyLive(ctx, conn, hashContent(bucket, aliases[i].SubBucket, aliases[i].Target), now)
-			if err != nil {
-				return false, err
-			}
-
-			if migrated {
-				logger.Debug().Msgf("Already seen under another class form: %v/%v", bucket, aliases[i].SubBucket)
-			}
-		}
-	}
-
-	if found {
-		if _, err = conn.ExecContext(ctx, "COMMIT"); err != nil {
-			return false, err
-		}
-
-		committed = true
-
-		return true, nil
-	}
-
-	// Absent or expired: flag under the current key. A legacy hit migrates
-	// forward with a fresh TTL, and the old row expires on its own.
-	expiry := now.Add(DefaultEntryTTL).Unix()
-	if _, err = conn.ExecContext(ctx, "INSERT OR REPLACE INTO kv (key, value, expires_at) VALUES (?, ?, ?)",
-		key, []byte(""), expiry); err != nil {
-		return false, err
-	}
-
-	if row != nil && !migrated {
-		rowKey, rowVal, err := row()
-		if err != nil {
-			return false, err
-		}
-
-		if rowKey != nil {
-			if _, err = conn.ExecContext(ctx, "INSERT OR REPLACE INTO kv (key, value, expires_at) VALUES (?, ?, NULL)",
-				rowKey, rowVal); err != nil {
-				return false, err
-			}
-		}
-	}
-
-	if _, err = conn.ExecContext(ctx, "COMMIT"); err != nil {
-		return false, err
-	}
-
-	committed = true
-
-	return migrated, nil
+// CheckAndFlagRecord is CheckAndFlagOutbox that also runs record, a readable
+// store of the event, in the same transaction: the flag, the outbox row and the
+// record commit together, so a hard kill cannot leave a flagged event
+// unrecorded. A nil record behaves as CheckAndFlagOutbox.
+//
+// record runs for every newly flagged event — forwarded, suppressed or first-run
+// seeded — and only when the identity was not already seen under an alias; an
+// error leaves the event unflagged, like row's. It holds the write lock, and
+// unlike row it writes through the transaction's own conn (see RecordFunc);
+// it still must not open another connection.
+func (db *Edb) CheckAndFlagRecord(ctx context.Context, bucket, subBucket string, target []string,
+	row func() ([]byte, []byte, error), record RecordFunc, aliases ...Alias,
+) (bool, error) {
+	return db.checkAndFlag(ctx, bucket, subBucket, target, row, record, aliases)
 }
 
 // keyLive reports whether key exists and is within its TTL. An expired row reads
@@ -384,6 +315,112 @@ func (db *Edb) ScanPrefix(ctx context.Context, prefix []byte) ([]KV, error) {
 	}
 
 	return out, rows.Err()
+}
+
+// checkAndFlag is the shared body of the CheckAndFlag* wrappers: probe the
+// current key, then the legacy hash and the aliases on a miss, and flag a new
+// event inside one BEGIN IMMEDIATE, running the outbox row func and the record
+// func in the same transaction (see their doc comments for the contract).
+func (db *Edb) checkAndFlag(ctx context.Context, bucket, subBucket string, target []string,
+	row func() ([]byte, []byte, error), record RecordFunc, aliases []Alias,
+) (bool, error) {
+	key := hashContent(bucket, subBucket, target)
+
+	now := time.Now()
+
+	conn, err := db.db.Conn(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+
+	if _, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return false, err
+	}
+
+	committed := false
+
+	defer func() { //nolint:contextcheck // detaching is the point, see below
+		if !committed {
+			// Fresh ctx: rollback must run even once the caller's is cancelled.
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+
+	found, err := keyLive(ctx, conn, key, now)
+	if err != nil {
+		return false, err
+	}
+
+	migrated := false
+
+	if !found {
+		// Flagged by a pre-separator release.
+		migrated, err = keyLive(ctx, conn, hashContentLegacy(bucket, subBucket, target), now)
+		if err != nil {
+			return false, err
+		}
+
+		for i := 0; i < len(aliases) && !migrated; i++ {
+			migrated, err = keyLive(ctx, conn, hashContent(bucket, aliases[i].SubBucket, aliases[i].Target), now)
+			if err != nil {
+				return false, err
+			}
+
+			if migrated {
+				logger.Debug().Msgf("Already seen under another class form: %v/%v", bucket, aliases[i].SubBucket)
+			}
+		}
+	}
+
+	if found {
+		if _, err = conn.ExecContext(ctx, "COMMIT"); err != nil {
+			return false, err
+		}
+
+		committed = true
+
+		return true, nil
+	}
+
+	// Absent or expired: flag under the current key. A legacy hit migrates
+	// forward with a fresh TTL, and the old row expires on its own.
+	expiry := now.Add(DefaultEntryTTL).Unix()
+	if _, err = conn.ExecContext(ctx, "INSERT OR REPLACE INTO kv (key, value, expires_at) VALUES (?, ?, ?)",
+		key, []byte(""), expiry); err != nil {
+		return false, err
+	}
+
+	if row != nil && !migrated {
+		rowKey, rowVal, err := row()
+		if err != nil {
+			return false, err
+		}
+
+		if rowKey != nil {
+			if _, err = conn.ExecContext(ctx, "INSERT OR REPLACE INTO kv (key, value, expires_at) VALUES (?, ?, NULL)",
+				rowKey, rowVal); err != nil {
+				return false, err
+			}
+		}
+	}
+
+	// A new event's readable record (--records): same transaction, so a flag
+	// never commits without it. Runs regardless of the row func's forward
+	// decision — suppressed and seeded events are stored too.
+	if record != nil && !migrated {
+		if err := record(ctx, conn, key); err != nil {
+			return false, err
+		}
+	}
+
+	if _, err = conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return false, err
+	}
+
+	committed = true
+
+	return migrated, nil
 }
 
 // prefixUpperBound returns the smallest key above every key under prefix, or nil

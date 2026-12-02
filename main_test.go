@@ -27,6 +27,9 @@ func TestMain(m *testing.M) {
 	rl := false
 	readingList = &rl
 
+	rec := false
+	records = &rec
+
 	on := true
 	examAlerts = &on
 	nationalExamAlerts = &on

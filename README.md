@@ -89,6 +89,7 @@ FLAGS
       --notes BOOL               send class teacher note, behaviour and activity alerts (default: true)
       --digest BOOL              send weekly exam digest (also needs [digest] enabled) (default: true)
       --driftcheck               check grades against the portal's own averages and warn when the portal changes
+      --records                  store every scraped event as a readable row in the local SQLite database
   -j, --jitter BOOL              enable slight (up to 10%) jitter for tick intervals (default: true)
   -f, --conffile STRING          configuration file (in TOML) (default: .e-dnevnik.toml)
   -b, --database STRING          alert database file (default: .e-dnevnik.db)
@@ -114,6 +115,7 @@ FLAGS
 | `--exams=false`, `--nationalexams=false`, `--absences=false`, `--notes=false` | Stops those alerts on every backend, calendars included. Events are still recorded as seen, so re-enabling does not replay them. Exams still appear in the digest. |
 | `--digest=false` | Same as `enabled = false` in `[digest]`. |
 | `--driftcheck` | Cross-checks each scrape against the portal's own subject averages and table headers, and its absence counts, and reports an absence or notes page it cannot read. A finding on two consecutive scrapes exits non-zero and sends a "🛠️ PROMJENA PORTALA" warning, at most once a week per user. Off by default. |
+| `--records` | Opt-in: writes every scraped event — grades, exams, notes, absences, reading lists, final and national grades — as a readable row in the `events` table of the alert database, in the same transaction as its dedup flag. Suppressed and first-run-seeded events are stored too; the digest and drift warnings are not events and are never stored. Rows carry no expiry: the table is a permanent local copy of the portal, queryable with SQLite's json functions, so a later read needs no scrape. A nil `--records` run stores nothing. |
 
 Exit status is non-zero when a scrape or a send fails.
 
@@ -133,7 +135,7 @@ Exit status is non-zero when a scrape or a send fails.
 | File | Contents | Created |
 |---|---|---|
 | `.e-dnevnik.toml` | Passwords and tokens | By you; tightened to `0600` on every load (warns if it cannot) |
-| `.e-dnevnik.db.sqlite` | Seen events and delivery queues | `0600` |
+| `.e-dnevnik.db.sqlite` | Seen events and delivery queues; with `--records`, a readable `events` table with every scraped event | `0600` |
 | `.e-dnevnik.wa.sqlite` | WhatsApp session | `0600`, working directory |
 | `calendar_token.json` | Google OAuth2 token | `0600`, working directory (`-g`) |
 
@@ -148,6 +150,7 @@ The configuration is read once at startup; restart the bot after changing a pass
 - **Seen events expire after 9000 hours** (about a year).
 - **A changed event is a new event.** Editing a grade's note, for example, alerts again.
 - **With more than one active class, subjects are named `Subject / Class`.** Gaining or finishing a class changes those names without repeating alerts.
+- **With `--records`, everything scraped is stored, alert or not.** A suppressed, stale or first-run-seeded event still gets its readable row, so the local copy never has gaps. An event seen under a class alias does not re-record; a dedup-TTL re-fire refreshes `last_seen` and keeps `first_seen`.
 
 ## Configuration
 

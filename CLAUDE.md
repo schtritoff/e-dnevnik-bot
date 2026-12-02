@@ -139,6 +139,15 @@ A user's first run stores hashes but forwards nothing. This prevents flooding on
 
 `DefaultEntryTTL = 9000h`. Expired rows are treated as absent and re-inserted. Long-lived installs will re-alert on stale events. Do not shorten this TTL without coordinating with the relevance-period filter in `msgDedup`.
 
+### Records store: everything scraped, in the flag's transaction — `--records`, `internal/sqlitedb/events.go`, `routines.go:msgDedup`
+
+Opt-in (`--records`, default off). The `events` table is a permanent, SQL-readable local copy of the portal — the reason it exists is so a later read (tasks from upcoming exams, reports) needs no scrape and no portal round-trip. Load-bearing, all enforced only by review:
+
+- **Same transaction as the flag.** `CheckAndFlagRecord` runs the `RecordFunc` inside the `BEGIN IMMEDIATE` that flags the event, so a hard kill cannot leave a flagged-but-unrecorded event. A record error rolls the flag back too: the event re-scrapes and re-records next cycle, rather than being seen-but-never-stored.
+- **Everything scraped is stored, alert or not.** Suppressed (`--notes=false`), stale and first-run-seeded events get rows too — the record runs on flag write, not on the forward decision that lives in the outbox row func. Gaps in the copy would defeat its purpose. The digest and drift warnings are not scraped events and never reach it.
+- **Never expire, never rewrite history.** The kv TTL sweep and `Existing()`'s `hasAnyRow` probe touch only `kv`. An event re-fired by the TTL upserts: `last_seen` refreshes, `first_seen` survives. An alias hit (class suffix gained or finished) records nothing — it is the same event already stored under its other subject form.
+- **Identity columns stay identity.** `fields` is stored pre-`withAverage` (the average has its own column), so the stored JSON is exactly the dedup-identity cells; `code` is an `EventCode` ordinal, appended-to-never-reordered like the CBOR queue. Tests need `TestMain` to give the `records` pointer a value — a nil pointer panics inside `msgDedup` and `recoverDedup` swallows it as silence.
+
 ### `Message.Fields` is the dedup identity — `internal/scrape/helpers.go:cellValues`
 
 `msgDedup` hashes `(Username, Subject, Fields)`, so `Fields` is identity, not presentation: **any change to which cells `cellValues` emits re-alerts every stored event once**, bounded only by the relevance period. Moving to one entry per `div.cell` did that, and folded the note column into the identity — a teacher editing a note now re-alerts an old grade. Intended, but user-visible: ship such a change with a release note.

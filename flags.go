@@ -28,12 +28,12 @@ const (
 )
 
 var (
-	debug, debugEvents, daemon, help, emulation, colorLogs, version, jitter, readingList *bool
-	examAlerts, nationalExamAlerts, digestAlerts, driftCheck, absenceAlerts, noteAlerts  *bool
-	confFile, dbFile, cpuProfile, memProfile, calTokFile                                 *string
-	tickInterval, relevancePeriod                                                        *time.Duration
-	retries                                                                              *uint
-	quietHours                                                                           *quietWindow
+	debug, debugEvents, daemon, help, emulation, colorLogs, version, jitter, readingList         *bool
+	examAlerts, nationalExamAlerts, digestAlerts, driftCheck, absenceAlerts, noteAlerts, records *bool
+	confFile, dbFile, cpuProfile, memProfile, calTokFile                                         *string
+	tickInterval, relevancePeriod                                                                *time.Duration
+	retries                                                                                      *uint
+	quietHours                                                                                   *quietWindow
 )
 
 // parseFlags populates the package-level flag pointers.
@@ -54,6 +54,7 @@ func parseFlags() {
 	noteAlerts = fs.BoolLongDefault("notes", true, "send class teacher note, behaviour and activity alerts")
 	digestAlerts = fs.BoolLongDefault("digest", true, "send weekly exam digest (also needs [digest] enabled)")
 	driftCheck = fs.BoolLong("driftcheck", "check grades against the portal's own averages and warn when the portal changes")
+	records = fs.BoolLong("records", "store every scraped event as a readable row in the local SQLite database")
 	jitter = fs.BoolDefault('j', "jitter", true, "enable slight (up to 10%) jitter for tick intervals")
 
 	confFile = fs.String('f', "conffile", DefaultConfFile, "configuration file (in TOML)")

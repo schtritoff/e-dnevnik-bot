@@ -54,6 +54,7 @@ Docs: a change to behaviour, flags, config keys, packages or tasks updates `READ
 | `--readinglist` | Process reading list events |
 | `--exams` / `--nationalexams` / `--absences` / `--notes` / `--digest` | Default true; `=false` suppresses those alerts (suppressed events are still dedup-flagged) |
 | `--driftcheck` | Cross-check scrapes against the portal's own averages; off by default |
+| `--records` | Opt-in: store every scraped event as a readable row in the alert database's `events` table, in the same transaction as its dedup flag |
 | `-r <uint>` | Retry attempts on error (default: 3) |
 
 ## Load-bearing invariants
@@ -69,6 +70,7 @@ Docs: a change to behaviour, flags, config keys, packages or tasks updates `READ
 - **First-run seeding is silent, per user** (`seed.go` + `msgDedup`): do not suppress. A newly scraped event code goes in `lateSeedCodes`, or upgrading alerts its whole history
 - **Digest and drift alerts bypass dedup** (`digest.go`, `drift.go`): a failed scrape must not claim a digest week or count as a quiet one
 - **TTL-based dedup re-fires** after ~1 year: `sqlitedb/db.go:CheckAndFlagTTL`
+- **Records store every scraped event** (`--records`, `sqlitedb/events.go`): the `events` row commits in the same transaction as its dedup flag, for forwarded, suppressed and seeded events alike; a record error leaves the event unflagged for the next cycle. No expiry — the point is a permanent local copy. An alias hit or a re-fire upserts nothing new: the first keeps `first_seen`, the refresh touches only `last_seen`
 - **Continuous jitter** `[0.9, 1.1)`: `main.go:durationRandJitter` — do not discretize
 - **Bounded version check**: `versionCheckTimeout = 30s` in `routines.go:versionCheck`
 
